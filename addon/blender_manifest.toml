@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "meshscript_three"
-version = "1.0.0"
+version = "2.0.0"
 name = "MeshScript for Three.js"
 tagline = "Export meshes, materials and animation as Three.js modules"
 maintainer = "MeshScript contributors"

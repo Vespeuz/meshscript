@@ -17,23 +17,63 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE. */
 // Pass the same Three.js namespace your renderer uses. No global state.
-export async function buildModel(T, data, options = {}) {
-  if (data.version !== 1) throw new Error('Unsupported MeshScript version');
+const pools=new WeakMap(), owners=new WeakMap(), levels=new WeakMap();
+async function decode(T,data){
   const types = {5120:Int8Array,5121:Uint8Array,5122:Int16Array,5123:Uint16Array,5125:Uint32Array,5126:Float32Array};
-  const arrays = data.arrays.map(([kind,width,norm,text]) => {
-    const raw = atob(text), bytes = new Uint8Array(raw.length);
-    for (let i=0;i<raw.length;i++) bytes[i]=raw.charCodeAt(i);
-    return new T.BufferAttribute(new types[kind](bytes.buffer),width,norm);
-  });
+  const arrays=[];
+  async function read(i){
+    const [kind,width,norm,text,meta={}]=data.arrays[i];
+    const raw=atob(text);
+    let bytes=new Uint8Array(raw.length);
+    for(let j=0;j<raw.length;j++)bytes[j]=raw.charCodeAt(j);
+    if(meta.zip){
+      if(typeof DecompressionStream==='undefined')throw Error('Use a modern browser or export without buffer compression.');
+      const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate'));
+      bytes=new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    let a=new types[kind](bytes.buffer);
+    if(meta.count!=null && a.length!==meta.count*width)throw Error('Invalid array length');
+    if(meta.step) a=Float32Array.from(a,(x,k)=>meta.min[k%width]+x*meta.step[k%width]);
+    arrays[i]=new T.BufferAttribute(a,width,norm);
+  }
+  for(let i=0;i<data.arrays.length;i+=12){
+    await Promise.all(data.arrays.slice(i,i+12).map((_,k)=>read(i+k)));
+  }
+  return arrays;
+}
+function release(pool){
+  if(--pool.refs!==0)return;
+  for(const item of pool.geometry.values())item.dispose();
+  for(const item of pool.textures.values())item.dispose();
+  pool.bank.delete(pool.data);
+}
+export async function buildModel(T,data,options={}){
+  if (![1,2].includes(data.version)) throw new Error('Unsupported MeshScript version');
+  let bank=pools.get(T);
+  if(!bank || options.share===false){
+    bank=new WeakMap();
+    if(options.share!==false)pools.set(T,bank);
+  }
+  let pool=bank.get(data);
+  if(!pool){
+    pool={bank,data,refs:0,arrays:decode(T,data),textures:new Map(),geometry:new Map(),pending:new Map()};
+    bank.set(data,pool);
+  }
+  pool.refs++;
+  try{return await assemble(T,data,options,pool)}
+  catch(error){release(pool);throw error}
+}
+async function assemble(T,data,options,pool){
+  const arrays=await pool.arrays;
   const root = new T.Group();
   root.name = options.name || (data.name || 'Asset') + '_Root';
   root.userData.meshScriptWarnings = data.warnings;
   const wraps = {33071:T.ClampToEdgeWrapping,33648:T.MirroredRepeatWrapping,10497:T.RepeatWrapping};
-  const textures = new Map(), pending = [], materials = new Map(), geometry = new Map();
+  const {textures,geometry}=pool, pending=[], materials=new Map();
   function texture(ref,srgb=false) {
     if (!ref || options.textures===false) return null;
     const key = JSON.stringify([ref,srgb]);
-    if (textures.has(key)) return textures.get(key);
+    if (textures.has(key)){pending.push(pool.pending.get(key));return textures.get(key)}
     const spec = data.textures[ref.index], sampler = data.samplers[spec.sampler] || {};
     const xf = ref.extensions?.KHR_texture_transform || {};
     const tex = new T.Texture();
@@ -51,7 +91,7 @@ export async function buildModel(T, data, options = {}) {
     pending.push(new T.ImageLoader().loadAsync(data.images[spec.source]).then(image=>{
       tex.image=image;tex.needsUpdate=true;
     }));
-    textures.set(key,tex);
+    pool.pending.set(key,pending[pending.length-1]);textures.set(key,tex);
     return tex;
   }
   function material(index,colors) {
@@ -79,11 +119,12 @@ export async function buildModel(T, data, options = {}) {
     }
     materials.set(key,m);return m;
   }
-  function makeGeometry(part) {
-    if (geometry.has(part)) return geometry.get(part);
+  function makeGeometry(part,index=part.index) {
+    const code=part.geo==null?part:part.geo+'@'+index;
+    if (geometry.has(code)) return geometry.get(code);
     const g=new T.BufferGeometry();
     for (const [key,id] of Object.entries(part.attrs)) g.setAttribute(key,arrays[id]);
-    if (part.index!=null) g.setIndex(arrays[part.index]);
+    if (index!=null) g.setIndex(arrays[index]);
     if (!g.attributes.normal) g.computeVertexNormals();
     for (const key of ['position','normal']) {
       if (part.morphs.some(x=>x[key]!=null)) {
@@ -92,7 +133,7 @@ export async function buildModel(T, data, options = {}) {
       }
     }
     g.morphTargetsRelative=true;
-    g.computeBoundingBox();g.computeBoundingSphere();geometry.set(part,g);
+    g.computeBoundingBox();g.computeBoundingSphere();geometry.set(code,g);
     return g;
   }
   const bones=new Set(data.skins.flatMap(s=>s.joints));
@@ -113,6 +154,7 @@ export async function buildModel(T, data, options = {}) {
     spec.parts.forEach((p,j)=>{
       const geo=makeGeometry(p), mat=material(p.material,!!geo.attributes.color);
       const mesh=n.skin!=null?new T.SkinnedMesh(geo,mat):new T.Mesh(geo,mat);
+      if(p.lod) levels.set(mesh,[geo,...p.lod.map(i=>makeGeometry(p,i))]);
       mesh.name=spec.name+'__'+j;mesh.castShadow=mesh.receiveShadow=options.shadows!==false;
       if (mesh.morphTargetInfluences) {
         const w=n.weights || spec.weights;
@@ -134,7 +176,7 @@ export async function buildModel(T, data, options = {}) {
   data.nodes.forEach((n,i)=>{
     if (n.skin==null) return;
     for (const mesh of pieces[i]) {
-      mesh.normalizeSkinWeights();mesh.bind(skins[n.skin],new T.Matrix4());
+      mesh.bind(skins[n.skin],new T.Matrix4());
       mesh.frustumCulled=false;
     }
   });
@@ -172,20 +214,68 @@ export async function buildModel(T, data, options = {}) {
   });
   await Promise.all(pending);
   for(const m of materials.values()) options.onMaterial?.(m);
+  owners.set(root,{pool,T,materials,distances:options.distances || data.distances || [15,40]});
+  if(options.instances ?? data.instance){
+    // Keep transforms in the common parent space. Never batch animated nodes.
+    const animated=new Set(data.clips.flatMap(c=>c.tracks.map(track=>track[0])));
+    const groups=new Map(),cell=options.cellSize || 32;
+    data.nodes.forEach((n,i)=>{
+      if(n.mesh==null || n.skin!=null || n.children?.length || animated.has(i) || n.extras)return;
+      const obj=nodes[i],parent=obj.parent;
+      if(!parent || obj.matrix.determinant()<=0 || pieces[i].some(m=>m.material.transparent || m.morphTargetInfluences)) return;
+      const sector=obj.position.toArray().map(v=>Math.floor(v/cell+.5)).join(',');
+      const key=parent.uuid+':'+(data.meshes[n.mesh].batch??n.mesh)+':'+sector;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(i);
+    });
+    for(const ids of groups.values()){
+      if(ids.length<2)continue;
+      const parent=nodes[ids[0]].parent;
+      pieces[ids[0]].forEach(first=>{
+        const batch=new T.InstancedMesh(first.geometry,first.material,ids.length);
+        batch.castShadow=first.castShadow;batch.receiveShadow=first.receiveShadow;
+        batch.name=first.name+'_batch';
+        batch.userData.sourceNames=ids.map(i=>nodes[i].name);
+        if(levels.has(first))levels.set(batch,levels.get(first));
+        ids.forEach((i,k)=>batch.setMatrixAt(k,nodes[i].matrix));
+        batch.computeBoundingBox();batch.computeBoundingSphere();parent.add(batch);
+      });
+      ids.forEach(i=>parent.remove(nodes[i]));
+    }
+  }
+  root.updateMatrixWorld(true);
   return root;
 }
 
-// Dispose only after removing the instance from your scene and stopping its mixer.
-export function disposeModel(root) {
-  const resources=new Set();
-  root.traverse(o=>{
-    if(o.geometry) resources.add(o.geometry);
-    if(o.skeleton) resources.add(o.skeleton);
-    if(o.material) for(const m of [o.material].flat()){
-      resources.add(m);
-      for(const x of Object.values(m)) if(x?.isTexture) resources.add(x);
+// Pass 0, 1 or 2 to inspect a single level. Omit it for automatic distance selection.
+export function updateLOD(root,camera,forced=-1){
+  const state=owners.get(root);
+  if(!state)return;
+  const {T,distances}=state;
+  const eye=new T.Vector3(),center=new T.Vector3();
+  if(forced<0)camera.getWorldPosition(eye);
+  root.updateWorldMatrix(true,true);
+  root.traverse(obj=>{
+    const list=levels.get(obj);
+    if(!list)return;
+    let index=forced;
+    if(index<0){
+      const bounds=obj.isInstancedMesh?obj.boundingSphere:list[0].boundingSphere;
+      const d=center.copy(bounds.center).applyMatrix4(obj.matrixWorld).distanceTo(eye)/(camera.zoom||1);
+      index=d>=distances[1]?2:d>=distances[0]?1:0;
     }
+    obj.geometry=list[index] || list[0];
   });
-  for(const item of resources) item.dispose();
 }
-
+export function disposeModel(root){
+  const state=owners.get(root);if(!state)return;
+  owners.delete(root);
+  const skeletons=new Set();
+  root.traverse(o=>{
+    if(o.skeleton)skeletons.add(o.skeleton);
+    if(o.isInstancedMesh)o.dispose();
+  });
+  for(const m of state.materials.values())m.dispose();
+  for(const sk of skeletons)sk.dispose();
+  release(state.pool);
+}

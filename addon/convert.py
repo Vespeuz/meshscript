@@ -84,8 +84,13 @@ def convert(path):
             tracks.append([target['node'],target['path'],s['input'],s['output'],s.get('interpolation','LINEAR')])
         if tracks:
             clips.append(dict(name=a.get('name','Clip'),tracks=tracks))
-    warnings = sorted(set(doc.get('extensionsUsed',[]))-{'KHR_materials_unlit','KHR_texture_transform','KHR_materials_emissive_strength'})
+    for texture in doc.get('textures',[]):
+        webp=texture.get('extensions',{}).pop('EXT_texture_webp',None)
+        if webp and 'source' not in texture:
+            texture['source']=webp['source']
+        if 'source' not in texture:
+            raise ValueError('Unsupported image type. Convert the source to PNG or JPEG')
+    warnings = sorted(set(doc.get('extensionsUsed',[]))-{'EXT_texture_webp','KHR_materials_unlit','KHR_texture_transform','KHR_materials_emissive_strength'})
     return dict(version=1, arrays=arrays, images=images, meshes=meshes, clips=clips,
                 roots=doc['scenes'][doc.get('scene',0)].get('nodes',[]), warnings=warnings,
                 **{k:doc.get(k,[]) for k in ('nodes','skins','materials','textures','samplers')})
-
