@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "meshscript_three"
+version = "1.0.0"
+name = "MeshScript for Three.js"
+tagline = "Export meshes, materials and animation as Three.js modules"
+maintainer = "MeshScript contributors"
+type = "add-on"
+tags = ["Import-Export"]
+blender_version_min = "4.5.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Read linked images and save models to your chosen folder"
